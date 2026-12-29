@@ -29,10 +29,15 @@ rows[25 * 37 + 31] = 44
 var(261, array(50, 0x100, bytes(rows), (3, 0, 36, 0, 273)))
 L0 = array(61, 0x5000, struct.pack('<10h', *range(20, 30))); L1 = array(62, 0x5100, struct.pack('<10h', *range(1, 11)))
 var(264, L0); var(265, L1)
-var(310, array(70, 0x5200, struct.pack('<27i', 1,0,0,0,L0,0,0,3,0, 2,0,0,0,L1,0,0,5,0, *[0]*9)))
+O1 = array(63, 0x5500, struct.pack('<9h', 1, 2, 25, 4, 5, 6, 7, 8, 9))
+var(310, array(70, 0x5200, struct.pack('<27i', 1,0,0,0,L0,L0,0,3,0, 2,0,0,0,L1,O1,0,5,0, *[0]*9)))
 var(319, array(80, 0x5300, struct.pack('<22h', 25,140,150,160,170,270,0,0,0,0,0, *[0]*11), (5, 0, 10, 0, 1)))
 var(413, array(81, 0x5400, bytes(20), (5, 0, 4, 0, 1)))
-var(442, 1)
+var(442, 1); var(443, 2); var(2, 6)
+# room variables of the field, after two look-alikes that must not be used
+room = alloc(8192)
+for off, bad in ((0, {25: 7}), (1024, {4: 9}), (4096, {})):
+    for n, v in {6: O1, 7: 2, 8: 25, 17: 1, 25: 1, 28: 1, **bad}.items(): put(room + off + n * 4, struct.pack('<i', v))
 var(294, 1); var(292, 25)
 print('ready', flush=True)
 for i in range(400):

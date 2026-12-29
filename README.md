@@ -11,7 +11,8 @@ Trainer for Backyard Baseball 2001 (the Steam one, *Backyard Baseball '01*). Win
 - Change strikes, balls and outs mid-game
 - Infinite stamina for your team
 - Give yourself special hits and pitches (Aluminum Power, Fireball, etc.)
-- Edit any player's stats. Yes, you can give everyone 100 power
+- Edit any player's stats. Yes, you can give everyone 100 power, or max out your whole team with one button. There's a checkbox that lets running, power, contact and arm go up to 255, which is as dumb as it sounds
+- Fast forward past the boring parts between pitches, like the catcher throwing the ball back
 - Looks like Windows XP
 
 ## Download
@@ -34,10 +35,13 @@ It hooks in once you're on the field, so it doesn't matter if you open the game 
 |---|---|
 | Ctrl+Up / Ctrl+Down | strikes +1 / -1 |
 | Ctrl+Right / Ctrl+Left | outs +1 / -1 |
+| Ctrl+Space | fast forward on / off |
 
 These are global, so they won't work in your other programs while the trainer is open. To change them, edit `HOTKEYS` at the top of `trainer.py`.
 
-A low beep means it didn't work, usually because a play is still going.
+Fast forward turns itself off when the next pitch starts, so you can just tap it after each pitch. It never speeds up the pitch or the play. If the announcer is holding things up, it cuts him off.
+
+A low beep means it didn't work, usually because a play is still going. You can turn the beeps off in the options. That gets saved to a small `trainer-settings.json` next to the trainer.
 
 ## Is this a virus?
 
@@ -53,7 +57,6 @@ gh attestation verify BackyardBaseballTrainer.exe --repo MrOkayCode/backyard-bas
 
 ## Known issues
 
-- The exe hasn't been tried on the real game yet, only on a fake one used for testing
 - Not tested on a regular Steam install yet. If you try it, open an issue and let me know if it works
 - It's supposed to turn itself off in online games, but that's untested. Don't use it online, don't be that guy
 - Doesn't work with the old CD version, ScummVM, or the other Backyard games

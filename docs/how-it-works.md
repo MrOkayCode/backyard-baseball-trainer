@@ -24,6 +24,22 @@ Addresses change every time the game starts, so the trainer searches for them.
 | Special pitches | slots 6 to 10 of your team's pitch list |
 | Player stats | only the values you changed, for this game only |
 
+Fast forward does four things between pitches:
+
+- It skips the catcher's throw back to the pitcher, by setting the variable the game itself sets when
+  Esc skips that throw.
+- When you bat, it ends the computer pitcher's three-second wait, by setting its countdown to 0.
+- If the only thing left to wait for is the announcer, it presses Esc in the game's window to cut him
+  off. The game ignores Esc at that point, so the trainer clears the variable that blocks it and puts
+  it back afterwards. This is the only time it sends the game a key.
+- It lowers the game's frame time from 6 sixtieths of a second to 1, which speeds up the animations.
+
+The game sets the frame time to 2 when a pitch starts, and the trainer takes that as the signal to
+stop. If you turn it on during a pitch, it starts once the play is over.
+
+The first two are room variables, which belong to the screen you are on. The trainer finds them by the
+batting order, the batter's place in it and the pitcher, and checks those again before every write.
+
 ## Rules it follows
 
 - Before it writes to an array, it checks that array's type and size.

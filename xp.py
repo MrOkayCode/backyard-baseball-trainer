@@ -150,7 +150,9 @@ class Check(tk.Canvas):
 
 
 class Meter(tk.Canvas):
-    """XP progress bar showing a 0-100 text variable as green blocks."""
+    """XP progress bar showing a text variable from 0 to top as green blocks."""
+    top = 100
+
     def __init__(self, master, var, w=86):
         super().__init__(master, width=w, height=15, bg='#FFFFFF', highlightthickness=0, bd=0)
         self.var, self.w = var, w
@@ -161,8 +163,8 @@ class Meter(tk.Canvas):
         self.delete('all')
         self.create_rectangle(0, 0, self.w - 1, 14, outline='#686868')
         text = self.var.get().strip()
-        v = min(100, int(text)) if text.isascii() and text.isdigit() else 0
-        end = 3 + round((self.w - 6) * v / 100)
+        v = min(self.top, int(text)) if text.isascii() and text.isdigit() else 0
+        end = 3 + round((self.w - 6) * v / self.top)
         stops = ((0, '#C4F3C4'), (.45, '#2BD32B'), (.6, '#2BD32B'), (1, '#B4EFB4'))
         for y in range(3, 12):
             for x in range(3, end, 8):
@@ -170,7 +172,9 @@ class Meter(tk.Canvas):
 
 
 class Number(tk.Frame):
-    """Text box with XP up/down arrows, 0-100."""
+    """Text box with XP up/down arrows, 0 to top."""
+    top = 100
+
     def __init__(self, master, var):
         super().__init__(master, bg='#7F9DB9')
         self.var = var
@@ -191,7 +195,7 @@ class Number(tk.Frame):
 
     def step(self, change):
         try:
-            self.var.set(str(max(0, min(100, int(self.var.get()) + change))))
+            self.var.set(str(max(0, min(self.top, int(self.var.get()) + change))))
         except ValueError:
             pass
 

@@ -5,14 +5,17 @@
 Start it before or after the game; it connects by itself once you are on the
 field. Hotkeys work while the game has focus. Offline games only.
 """
-import argparse, ctypes, queue, struct, sys, threading, winsound
+import argparse, ctypes, json, os, queue, struct, sys, threading, winsound
 import tkinter as tk
 from tkinter import ttk
 from ctypes import wintypes as wt
 import finder as F
 import xp
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
+# Created next to the program the first time you change an option
+SETTINGS = os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__)),
+                        'trainer-settings.json')
 
 CTRL, SHIFT, NOREPEAT = 0x0002, 0x0004, 0x4000
 # (modifier, virtual key, label, what, change) -- edit here to change hotkeys
@@ -21,9 +24,21 @@ HOTKEYS = [
     (CTRL, 0x28, 'Ctrl+Down', 'strikes', -1),
     (CTRL, 0x27, 'Ctrl+Right', 'outs', +1),
     (CTRL, 0x25, 'Ctrl+Left', 'outs', -1),
+    (CTRL, 0x20, 'Ctrl+Space', 'speed', 0),
 ]
 COUNTS = {'strikes': (F.STRIKES, 2), 'outs': (F.OUTS, 2), 'balls': (F.BALLS, 3)}  # variable, highest value
 ONLINE = 399
+# Time per frame, in 1/60 s. On the field the game uses 6, and 2 from the start
+# of a pitch until the play is over. 0 would crash it: scripts divide by this.
+FRAME_TIME, NORMAL, PITCH, FAST = 2, 6, 2, 1
+# Room variables: a second block, used by the scripts of the screen you are on.
+# These are the field's. SKIP_THROW is what the game itself sets when Esc skips
+# the catcher's throw; PITCH_WAIT counts down to the computer's next pitch.
+BALL, SWING, ORDER, SPOT, PITCHER, PITCH_WAIT, BATTER_READY, PITCHER_READY, SKIP_THROW = 4, 5, 6, 7, 8, 13, 17, 25, 54
+FIELDING_CONTROL = 443            # 1 = local player, 2 = computer
+# Speech holds up the next pitch. Esc cuts it off only while KEYS_ON is 0.
+SPEECH_QUEUE, PITCH_DONE, KEYS_ON = 38, 39, 51      # room variables
+SPEECH = 323                      # script that is talking, 0 = nobody
 # Outs the game has already dealt with. After each pitch, if this differs from
 # OUTS, the game assumes the batter was put out and brings up the next one.
 OUTS_HANDLED = 311
@@ -36,15 +51,39 @@ SHAPES = {261: (BYTE, 36, 273), 319: (INT16, 10, 1), 413: (INT16, 4, 1)}
 HITS = {1: 'Aluminum Power', 2: 'Screaming Line Drive', 3: 'Undergrounder', 4: 'Crazy Bunt'}
 PITCHES = {18: 'Corkscrew', 19: 'Zigzag', 20: 'Big Freeze', 21: 'Fireball', 22: 'Spitball',
            23: 'Crazyball', 24: 'Slo-Mo', 25: 'Elevator', 26: 'Juice Box'}
-# Editable columns of the stats table, all 0-100
+# Editable columns of the stats table, 0-100 in the normal game
 RATINGS = {4: 'Running', 7: 'Power', 8: 'Contact', 9: 'Vision', 5: 'Arm', 6: 'Throwing',
            3: 'Coordination', 1: 'Stamina', 2: 'Intelligence', 10: 'Attention', 12: 'Aggression'}
 ACCURACY = {14: 'Heat', 15: 'Slowball', 16: 'Left Hook', 17: 'Right Hook',
             **{n: t for n, t in PITCHES.items() if n < 26}}
+# Running, power, contact and arm: the game does not cap these, so more than 100 has an effect
+UNCAPPED, BYTE_MAX = (4, 7, 8, 5), 255
 SLOTS = range(6, 11)              # special-pitch slots; 1-5 are the regular pitches
 
 F.k32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
                                      ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+
+
+def highest(column, beyond):
+    return BYTE_MAX if beyond and column in UNCAPPED else 100
+
+
+def press_esc(pid):
+    """Send Esc to the windows of that process only."""
+    u = ctypes.WinDLL('user32')
+    u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    u.IsWindowVisible.argtypes = [wt.HWND]
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(h, _):
+        owner = wt.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(owner))
+        if owner.value == pid and u.IsWindowVisible(h):
+            u.PostMessageW(h, 0x0100, 0x1B, 0x00010001)      # key down
+            u.PostMessageW(h, 0x0101, 0x1B, 0xC0010001)      # key up
+        return True
+    u.EnumWindows(each, 0)
 
 
 class RWMem(F.Mem):
@@ -62,6 +101,9 @@ class Session:
     """Connection to one running game."""
     def __init__(self, pid):
         self.mem = RWMem(pid)
+        self.fast, self.pace = False, None      # pace: the game's own frame time
+        self.room = None          # address of the field's room variables
+        self.pid, self.keys_off, self.esc_wait = pid, False, 0
         self.edits = {}           # player -> {column: (value before, value written)}
         try:
             snap = self.mem.snapshot()
@@ -70,6 +112,7 @@ class Session:
                 arr = F.find_arrays(self.mem, snap, g, w, stats)
                 if arr:
                     self.game = F.Game(self.mem, g, w, arr['stats'], arr['width'], arr)
+                    self.find_room(snap)
                     return
             raise LookupError('Game found. Waiting for you to get on the field...')
         except BaseException:
@@ -108,6 +151,133 @@ class Session:
             return False, 'Windows refused the change'
         return True, f'{what.capitalize()}: {now} -> {new}'
 
+
+    # --- speed ----------------------------------------------------------------
+    def lineup_spot(self):
+        """What the room variables must say now: (batting order id, spot, pitcher), or None."""
+        bat = self.game.var(F.BAT_TEAM)
+        teams, pitching = self.game.array(self.game.var(310)), self.checked(319)
+        if bat not in (0, 1) or not teams or not pitching or self.game.gw != 4:
+            return None
+        order = self.mem.ints(teams + bat * 36 + 5 * 4, 1)
+        at = order and self.game.array(order[0])
+        width = at and {(BYTE,): 1, (INT16,): 2, (6,): 4}.get(self.mem.ints(at - self.game.arr['header'], 1))
+        spots = width and self.mem.ints(at, 9, width)
+        batter = self.game.var(F.BATTER)
+        if not spots or batter not in spots:
+            return None
+        return order[0], spots.index(batter), self.mem.ints(pitching + (1 - bat) * 22, 1, 2)[0]
+
+    def room_vars(self, at):
+        """The first room variables, or None if this is not the field's block."""
+        v, want = at and self.mem.ints(at, 64), self.lineup_spot()
+        if v and want and v[ORDER:PITCHER + 1] == want and v[BALL] in (0, 1, 2) and all(
+                v[n] in (0, 1) for n in (SWING, BATTER_READY, PITCHER_READY, SKIP_THROW)):
+            return v
+        return None
+
+    def find_room(self, snap=None):
+        want = self.lineup_spot()
+        if not want:
+            return False
+        found, pattern = [], F.enc(want, 4)
+        for base, d in snap or self.mem.snapshot():
+            i = d.find(pattern)
+            while i >= 0:
+                at = base + i - ORDER * 4
+                if at % 4 == 0 and self.room_vars(at):
+                    found.append(at)
+                i = d.find(pattern, i + 1)
+        self.room = found[0] if len(found) == 1 else None      # unsure: use none
+        return bool(self.room)
+
+    def skip_waits(self):
+        """Between pitches: drop the throw back to the pitcher and the computer's wait."""
+        v = self.room_vars(self.room)
+        if not v or v[BALL]:
+            return
+        self.cut_speech(v)
+        if not v[PITCHER_READY]:
+            if not v[SKIP_THROW]:
+                self.mem.write(self.room + SKIP_THROW * 4, struct.pack('<i', 1))
+        elif (v[BATTER_READY] and not v[SWING] and v[PITCH_WAIT] > 1
+              and self.game.var(FIELDING_CONTROL) == 2 and self.game.var(BATTING_CONTROL) == 1):
+            self.mem.write(self.room + PITCH_WAIT * 4, struct.pack('<i', 0))
+
+    def cut_speech(self, v):
+        """When only talking holds up the pitch, let Esc work and press it."""
+        ready = v[BATTER_READY] and v[PITCHER_READY] and not v[PITCH_DONE]
+        if not ready or not (v[SPEECH_QUEUE] or self.game.var(SPEECH)):
+            return self.keys_back()
+        if v[KEYS_ON] == 1 and self.mem.write(self.room + KEYS_ON * 4, struct.pack('<i', 0)):
+            self.keys_off = True
+        if self.esc_wait:             # every 0.3 s: there may be more lines to come
+            self.esc_wait -= 1
+        else:
+            self.esc_wait = 2
+            press_esc(self.pid)
+
+    def keys_back(self):
+        self.esc_wait = 0
+        if self.keys_off:
+            v = self.room_vars(self.room)
+            if v and v[KEYS_ON] == 0:
+                self.mem.write(self.room + KEYS_ON * 4, struct.pack('<i', 1))
+            self.keys_off = False
+
+    def set_fast(self, on):
+        """Start or stop fast forward. Returns (ok, message)."""
+        now = self.game.var(FRAME_TIME)
+        if not on:
+            self.fast = False
+            self.keys_back()
+            if now == FAST and self.pace:
+                self.put(FRAME_TIME, self.pace)
+            return True, 'Normal speed'
+        if self.game.var(ONLINE):
+            return False, 'Online game: changes are off'
+        if now not in (NORMAL, PITCH):
+            return False, 'Speed up only works on the field'
+        if not self.room_vars(self.room) and not self.find_room():
+            return False, 'Cannot fast forward right now, try again after the next pitch'
+        if now == PITCH:              # the pitch and the play stay at normal speed
+            self.fast, self.pace = True, now
+            return True, 'Fast forward starts after this play'
+        if not self.put(FRAME_TIME, FAST):
+            return False, 'Windows refused the change'
+        self.fast, self.pace = True, now
+        return True, 'Fast forward'
+
+    def keep_speed(self):
+        """Call often. Holds fast forward until the next pitch starts, or the field
+        is left. Returns a message when it has just stopped, else None."""
+        if self.pace is None:         # never used: leave the game's speed alone
+            return None
+        now, online = self.game.var(FRAME_TIME), self.game.var(ONLINE)
+        if not self.fast:
+            # some screens save the speed and restore it later, so ours can come back
+            if now == FAST and not online:
+                self.put(FRAME_TIME, self.pace)
+            return None
+        if online:
+            return self.set_fast(False)[1]
+        if now == FAST:
+            self.skip_waits()
+            return None
+        if now == self.pace == PITCH:     # still waiting for this play to end
+            return None
+        # the game has just set its own speed
+        if now == NORMAL:
+            self.pace = now
+            self.put(FRAME_TIME, FAST)
+            self.skip_waits()
+            return None
+        self.fast = False
+        self.keys_back()
+        if now != PITCH:
+            return 'Normal speed'
+        self.pace = NORMAL
+        return 'Normal speed for the pitch'
 
     # --- your team only -------------------------------------------------------
     def my_team(self):
@@ -154,8 +324,8 @@ class Session:
         """Write {column: value}. Returns (ok, message)."""
         if self.game.var(ONLINE):
             return False, 'Online game: changes are off'
-        if any(c not in RATINGS and c not in ACCURACY or not 0 <= v <= 100 for c, v in new.items()):
-            return False, 'Stats must be whole numbers from 0 to 100'
+        if any(c not in RATINGS and c not in ACCURACY or not 0 <= v <= highest(c, True) for c, v in new.items()):
+            return False, 'That is too high or too low for this stat'
         now, a = self.ratings(p), self.checked(261)
         if not now or not a:
             return False, 'That player is not in the current game'
@@ -178,6 +348,26 @@ class Session:
         if ok:
             self.edits.pop(p, None)
         return ok, text
+
+    def whole_team(self, do, done):
+        """Run do(player) for each player of the human team. Returns (ok, message)."""
+        t = self.my_team()
+        if t is None:
+            return False, 'This needs one human team, offline'
+        team = [p for p in self.game.team(t)['ids'] if 0 < p < F.NROWS]
+        for p in team:
+            ok, text = do(p)
+            if not ok:
+                return False, text
+        return True, done.format(len(team))
+
+    def max_team(self, beyond=False):
+        best = {c: highest(c, beyond) for c in (*RATINGS, *ACCURACY)}
+        return self.whole_team(lambda p: self.set_ratings(p, best), 'Your {} players now have 100 in everything'
+                               + (', or 255 where allowed' if beyond else ''))
+
+    def undo_team(self):
+        return self.whole_team(self.undo, 'Your {} players are back to their own stats')
 
     def row(self, num):
         """(address, values) of the human team's row, or (None, None)."""
@@ -230,6 +420,23 @@ class Session:
         return True, f'{PITCHES[p]}: {new % 10 + 1}. Shows with the next batter'
 
 
+def load_settings():
+    try:
+        with open(SETTINGS, encoding='utf-8') as f:
+            return {'beeps': json.load(f).get('beeps') is not False}
+    except (OSError, ValueError, AttributeError):
+        return {'beeps': True}
+
+
+def save_settings(values):
+    try:
+        with open(SETTINGS, 'w', encoding='utf-8') as f:
+            json.dump(values, f)
+        return True
+    except OSError:                   # for example a read-only folder
+        return False
+
+
 class Hotkeys(threading.Thread):
     """Global hotkeys, delivered to a queue as (what, change)."""
     def __init__(self, out):
@@ -256,28 +463,33 @@ class StatEditor:
         self.win = tk.Toplevel(app.root)
         rows = max(len(RATINGS), len(ACCURACY))
         box_h = 34 + rows * 23
-        x = xp.Window(self.win, 'Player stats', 602, 162 + box_h)
+        x = xp.Window(self.win, 'Player stats', 602, 193 + box_h)
         c, bottom = x.c, 82 + box_h
         x.pane(xp.TITLE_H, x.h - 34)
         self.pick = x.place(ttk.Combobox(c, state='readonly', width=38, style='XP.TCombobox', font=xp.FONT), 14, 42)
         self.pick.bind('<<ComboboxSelected>>', lambda e: self.load())
         self.pick['postcommand'] = self.refresh
-        self.vars, self.max_buttons = {}, {}
+        self.vars, self.max_buttons, self.limited = {}, {}, {}
         for left, title, items in ((14, 'Ratings', RATINGS), (306, 'Pitch accuracy', ACCURACY)):
             x.group(left, 74, 282, box_h, title)
             for i, (n, text) in enumerate(items.items()):
                 y = 104 + i * 23
                 c.create_text(left + 10, y + 10, text=text, anchor='w', font=xp.FONT, fill=xp.NAVY)
                 v = self.vars[n] = tk.StringVar(self.win)
-                x.place(xp.Meter(c, v), left + 94, y + 2)
-                x.place(xp.Number(c, v), left + 186, y)
+                self.limited[n] = (x.place(xp.Meter(c, v), left + 94, y + 2), x.place(xp.Number(c, v), left + 186, y))
                 self.max_buttons[n] = x.place(xp.Button(c, '100', lambda k=n: self.fill([k]), 32, 19, font=xp.SMALL), left + 240, y)
+        self.beyond = tk.BooleanVar(self.win, value=False)
+        x.place(xp.Check(c, 'Up to 255: running, power, contact, arm', self.beyond, 264), 24, 104 + len(RATINGS) * 23)
+        self.beyond.trace_add('write', lambda *_: self.set_limits())
         at = 14
         for text, do, width, kind in (('Apply', self.apply, 90, 'green'), ('Fill ratings 100', lambda: self.fill(RATINGS), 112, 'plain'),
                                       ('Fill pitches 100', lambda: self.fill(ACCURACY), 112, 'plain'),
                                       ('Undo my edits', self.undo, 104, 'plain'), ('Reload', self.load, 76, 'plain')):
             x.place(xp.Button(c, text, do, width, 25, kind, '#6779D8', xp.BOLD if kind == 'green' else xp.FONT), at, bottom + 6)
             at += width + 8
+        c.create_text(14, bottom + 49, text='Your whole team, right away:', anchor='w', font=xp.FONT, fill='#FFFFFF')
+        self.team_max = x.place(xp.Button(c, 'Everyone to 100', lambda: self.team('max_team', self.beyond.get()), 112, 25, 'green', '#6779D8', xp.BOLD), 206, bottom + 37)
+        self.team_undo = x.place(xp.Button(c, 'Undo for everyone', lambda: self.team('undo_team'), 118, 25, 'plain', '#6779D8', xp.FONT), 326, bottom + 37)
         x.taskbar(x.h - 34, 34)
         self.msg = xp.CanvasText(c, 14, x.h - 16, 'Changes last for this game only and are not saved.', anchor='w', font=xp.FONT, fill='#FFFFFF')
         r = app.root
@@ -322,9 +534,20 @@ class StatEditor:
         for c, v in self.vars.items():
             v.set(self.loaded.get(c, ''))
 
+    def set_limits(self):
+        for c in UNCAPPED:
+            top, b = highest(c, self.beyond.get()), self.max_buttons[c]
+            for control in self.limited[c]:
+                control.top = top
+            self.limited[c][0].show()
+            b.args = (str(top), *b.args[1:])
+            b.show()
+        self.msg['text'] = ('Every 100 button now gives 255 for running, power, contact and arm' if self.beyond.get()
+                            else 'Stats go up to 100')
+
     def fill(self, columns):
         for c in columns:
-            self.vars[c].set(100)
+            self.vars[c].set(highest(c, self.beyond.get()))
         self.msg['text'] = 'Press Apply to use these values'
 
     def finish(self, result):
@@ -339,12 +562,17 @@ class StatEditor:
         try:                          # only the fields you changed are written
             new = {c: int(v.get()) for c, v in self.vars.items() if v.get().strip() != str(self.loaded[c])}
         except ValueError:
-            self.msg['text'] = 'Stats must be whole numbers from 0 to 100'
+            self.msg['text'] = 'Stats must be whole numbers'
             return
-        if any(not 0 <= v <= 100 for v in new.values()):
-            self.msg['text'] = 'Stats must be whole numbers from 0 to 100'
-            return
+        for c, v in new.items():
+            top = highest(c, self.beyond.get())
+            if not 0 <= v <= top:
+                self.msg['text'] = f'{RATINGS.get(c) or ACCURACY[c]} must be from 0 to {top}'
+                return
         self.finish(self.guard(lambda s: s.set_ratings(self.player, new)))
+
+    def team(self, what, *args):
+        self.finish(self.guard(lambda s: getattr(s, what)(*args)))
 
     def undo(self):
         if self.player is not None:
@@ -412,10 +640,39 @@ class App:
                 c.create_text(left + 12, y + 10, text=text, anchor='w', font=xp.FONT, fill=xp.NAVY)
                 self.uses[kind, n] = xp.CanvasText(c, left + 180, y + 10, '-', font=xp.BOLD, fill=xp.LINK)
                 x.place(xp.Button(c, '+', lambda k=kind, m=n: self.add(k, m), 24, 21, 'green'), left + 198, y)
-        x.group(14, top + 160, 234, 113, 'Stamina')
+        x.group(14, top + 160, 234, 113, 'Options')
         self.rest = tk.BooleanVar(self.root, value=False)
-        x.place(xp.Check(c, 'Infinite stamina', self.rest, 200), 24, top + 194)
-        c.create_text(44, top + 220, anchor='nw', width=190, font=xp.SMALL, fill='#4A5E94', text='Keeps your whole team fresh. The other team still gets tired.')
+        x.place(xp.Check(c, 'Infinite stamina (your team only)', self.rest, 210), 24, top + 190)
+        self.fast = tk.BooleanVar(self.root, value=False)
+        key = next((label for _, _, label, what, _ in HOTKEYS if what == 'speed'), None)
+        x.place(xp.Check(c, 'Fast forward' + (f' ({key})' if key else ''), self.fast, 210), 24, top + 212)
+        c.create_text(44, top + 231, anchor='nw', font=xp.SMALL, fill='#4A5E94', text='Stops by itself at the next pitch.')
+        self.fast.trace_add('write', lambda *_: self.fast_clicked())
+        self.beeps = tk.BooleanVar(self.root, value=load_settings()['beeps'])
+        x.place(xp.Check(c, 'Beeps', self.beeps, 210), 24, top + 248)
+        self.beeps.trace_add('write', lambda *_: self.save_options())
+
+    def fast_clicked(self):
+        if self.fast.get() != bool(self.session and self.session.fast):
+            self.toggle_speed()
+
+    def toggle_speed(self):
+        on = not (self.session and self.session.fast)
+        self.act(lambda s: s.set_fast(on), on)
+        self.fast.set(bool(self.session and self.session.fast))
+
+    def close(self):
+        """Do not leave the game running fast after the trainer has gone."""
+        if self.session:
+            try:
+                if self.session.fast:
+                    self.session.set_fast(False)
+            except (EOFError, TypeError):
+                pass
+
+    def save_options(self):
+        if not save_settings({'beeps': self.beeps.get()}):
+            self.msg['text'] = 'Could not save this option. It lasts until you close the trainer'
 
     def edit_stats(self):
         if self.editor and self.editor.win.winfo_exists():
@@ -430,6 +687,7 @@ class App:
         if self.session:
             self.session.mem.close()
         self.session, self.wait = None, 20
+        self.fast.set(False)
         self.msg['text'] = text
         self.batter['text'] = ''
         for n in (*self.nums.values(), *self.uses.values()):
@@ -461,6 +719,8 @@ class App:
             except (EOFError, TypeError):
                 return self.lost('Lost the game. Reconnecting...')
         self.msg['text'] = text
+        if not self.beeps.get():
+            return
         # audible confirmation, for when the game covers this window
         freq = (880 if up else 520) if ok else 200
         threading.Thread(target=winsound.Beep, args=(freq, 90), daemon=True).start()
@@ -472,6 +732,10 @@ class App:
                 for w, n in self.nums.items():
                     n['text'] = s[w]
                 self.batter['text'] = 'Batting: ' + F.name(s['batter'])
+                note = self.session.keep_speed()
+                if note:
+                    self.msg['text'] = note
+                    self.fast.set(False)
                 if self.rest.get() and not self.session.rest_team():
                     self.rest.set(False)
                     self.msg['text'] = 'Infinite stamina needs one human team, offline'
@@ -485,7 +749,11 @@ class App:
         else:
             self.connect()
         while not self.q.empty():
-            self.bump(*self.q.get())
+            what, change = self.q.get()
+            if what == 'speed':
+                self.toggle_speed()
+            else:
+                self.bump(what, change)
         self.root.after(100, self.tick)
 
 
@@ -504,7 +772,9 @@ if __name__ == '__main__':
     # own taskbar button with our icon, instead of sharing Python's
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('BackyardBaseball.Trainer')
     try:
-        App(pid).root.mainloop()
+        app = App(pid)
+        app.root.mainloop()
+        app.close()
     except Exception as e:            # there is no console to show it in
         user.MessageBoxW(None, f'The trainer could not start.\n\n{type(e).__name__}: {e}', 'Backyard Baseball trainer', 0x10)
         raise
